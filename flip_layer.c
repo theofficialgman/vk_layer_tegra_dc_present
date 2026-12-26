@@ -681,6 +681,10 @@ typedef struct DevNode {
        layer_CreateXcbSurfaceKHR (the icd_surface in our Surface*). */
     bool passthrough;
     DeviceDispatch d;
+    /* Loader callback that marks a queue or command buffer this layer got
+       from the next layer itself as belonging to this device -- see
+       set_loader_data. */
+    PFN_vkSetDeviceLoaderData set_loader_data;
     VkPhysicalDeviceMemoryProperties memp;
     uint32_t graphics_qfi;
     VkQueue graphics_queue;      /* lazy-resolved */
@@ -703,6 +707,24 @@ typedef struct DevNode {
     int             submit_inflight;  /* DEBUG: should always be 0 or 1 */
     struct DevNode *next;
 } DevNode;
+
+/* The loader marks every VkQueue and VkCommandBuffer an app receives with
+   its device's dispatch pointer, but it never sees the ones a layer gets
+   by calling the next layer directly. The layer has to have those marked
+   itself (loader-layer interface: "Creating New Dispatchable Objects").
+   Without it, a layer below this one that looks its device up by dispatch
+   key finds nothing and may crash. */
+static VkResult set_loader_data(DevNode *dev, void *object) {
+    if (!dev->set_loader_data) return VK_SUCCESS; /* loader gave no callback */
+    return dev->set_loader_data(dev->device, object);
+}
+
+static VkResult alloc_cmdbuf(DevNode *dev, const VkCommandBufferAllocateInfo *cbai,
+                              VkCommandBuffer *cb) {
+    VkResult r = dev->d.AllocateCommandBuffers(dev->device, cbai, cb);
+    return r == VK_SUCCESS ? set_loader_data(dev, *cb) : r;
+}
+
 static DevNode *g_dev_table[HASH_BUCKETS];
 static pthread_mutex_t g_dev_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -2287,7 +2309,7 @@ static bool setup_hidden_snapshot(DevNode *dev, Swapchain *sc) {
         same as flip_cmdbuf, so no cross-thread pool-usage concern. */
     cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     cbai.commandBufferCount = 1;
-    if (d->AllocateCommandBuffers(dev->device, &cbai, &sc->snap_cmdbuf) != VK_SUCCESS)
+    if (alloc_cmdbuf(dev, &cbai, &sc->snap_cmdbuf) != VK_SUCCESS)
         return false;
     VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
     if (d->CreateFence(dev->device, &fci, NULL, &sc->snap_fence) != VK_SUCCESS)
@@ -2654,7 +2676,7 @@ static bool create_flip_sync_only(DevNode *dev, Swapchain *sc, PerImage *pi) {
     cbai.commandPool = sc->flip_cpool;
     cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     cbai.commandBufferCount = 1;
-    if (d->AllocateCommandBuffers(dev->device, &cbai, &pi->flip_cmdbuf) != VK_SUCCESS)
+    if (alloc_cmdbuf(dev, &cbai, &pi->flip_cmdbuf) != VK_SUCCESS)
         return false;
     VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
     if (d->CreateFence(dev->device, &fci, NULL, &pi->flip_fence) != VK_SUCCESS)
@@ -5088,6 +5110,12 @@ layer_CreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo *ci,
     PFN_vkGetDeviceProcAddr   next_gdpa = lci->u.pLayerInfo->pfnNextGetDeviceProcAddr;
     lci->u.pLayerInfo = lci->u.pLayerInfo->pNext;
 
+    PFN_vkSetDeviceLoaderData set_data = NULL;
+    for (const VkLayerDeviceCreateInfo *c = ci->pNext; c; c = c->pNext)
+        if (c->sType == VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO &&
+            c->function == VK_LOADER_DATA_CALLBACK)
+            set_data = c->u.pfnSetDeviceLoaderData;
+
     /* Vendor check: this layer is designed exclusively for NVIDIA Tegra
        (vendorID 0x10DE).  For any other driver — llvmpipe, Mesa radv,
        etc. — pass through entirely without modifying the extension list
@@ -5181,6 +5209,8 @@ layer_CreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo *ci,
     node->device = *pDev;
     node->phys = phys;
     node->key = dispatch_key(*pDev);
+    node->set_loader_data = set_data;
+    if (!set_data) LOG_WARN("CreateDevice: no loader data callback");
 
 #define D(name) node->d.name = (PFN_vk##name)next_gdpa(*pDev, "vk" #name)
     D(GetDeviceProcAddr);
@@ -5275,6 +5305,7 @@ layer_CreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo *ci,
         if (qfs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) { node->graphics_qfi = i; break; }
     free(qfs);
     node->d.GetDeviceQueue(*pDev, node->graphics_qfi, 0, &node->graphics_queue);
+    if (node->graphics_queue) set_loader_data(node, node->graphics_queue);
     pthread_mutex_init(&node->submit_lock, NULL);
 
     dev_insert(node);
