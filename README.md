@@ -32,6 +32,11 @@ engaging FLIP4 for it, only real per-frame overhead. See the
 `VK_TEGRA_DC_PRESENT_ALLOW_WINDOWED`/`_ALLOW_IMMEDIATE` overrides below
 if you need to test the FLIP4 path itself against either.
 
+**Layer order:** the layer moves itself below all other Vulkan layers, right
+above the driver, so overlays and debugging layers (MangoHud, the Khronos
+validation layer) see the app's swapchain and presents as usual. The
+loader's own order doesn't matter. See "Position in the layer chain" below.
+
 **Installation:**
 
 ```sh
@@ -61,6 +66,9 @@ to leave unset for normal use.
   layer at all). Useful for A/B comparison. Setting this to ANY value
   disables the layer, not just `1` -- don't set it at all if you want the
   layer enabled.
+- `VK_TEGRA_DC_PRESENT_BOTTOM=0` -- stay where the Vulkan loader put the
+  layer instead of moving below all other layers. Layers below this one
+  then never see a present (MangoHud shows nothing). For testing only.
 - `VK_TEGRA_DC_PRESENT_LOG=<0-3>` -- log level: 0 silent, 1 warn/err,
   2 info (recommended for normal runs), 3 debug.
 - `VK_TEGRA_DC_PRESENT_LOG_FILE=<path>` -- also append the log to a file.
@@ -167,6 +175,32 @@ was removed)
   `tegra_dc_ext_pin_window()` actually calls) works with any dma-buf fd
   regardless of which subsystem exported it, so the raw Vulkan-exported fd
   is handed to `FLIP4` directly as `buff_id`.
+
+## Position in the layer chain
+
+This layer replaces `vkQueuePresentKHR` and doesn't pass the call on, so a
+layer below it never sees a present. The Vulkan loader reads the manifests of
+one folder in `readdir()` order, which differs between installs, so without
+further measures MangoHud works on one system and shows nothing on the next.
+A manifest can't ask for a position.
+
+- The loader gets the `top_*` functions, which only pass calls on. During
+  `vkCreateInstance` and `vkCreateDevice` they append one link to the
+  loader's chain, so that the last layer calls the real `layer_*` functions
+  where it would have called the driver. If this layer is last already, they
+  call the `layer_*` functions directly.
+- `VK_LOADER_DEBUG=layer` still prints the loader's order. With
+  `VK_TEGRA_DC_PRESENT_LOG=2` this layer logs `moved below the other layers`,
+  once for the instance and once for the device, each only if there was a
+  layer below it.
+- This relies on the layout of the loader's chain, which the layer interface
+  doesn't promise to keep. Tested with loader 1.3.275 (Ubuntu 24.04) on
+  L4T 32.3.1, 35.7 and 36.5.2.
+- The loader settings file (`vk_loader_settings.json`) can also put a layer
+  last, but loader 1.3.275 crashes with it when `VK_INSTANCE_LAYERS` is set.
+- The `vkvideofix` layer (Vulkan Video on L4T 36.5.2) must be a version that
+  takes its submit lock just above the driver. With older ones mpv 0.42
+  freezes.
 
 ## Bugs found and fixed along the way (all confirmed via kernel source, not guessed)
 
@@ -279,6 +313,11 @@ explain exactly why it fell back to native (tearing) WSI instead:
   `VK_TEGRA_DC_PRESENT_LOG=3` and check for `FLIP4 failed:` warnings --
   that means it did engage but the ioctl itself is erroring; please
   report this with the log.
+
+**MangoHud or another layer shows nothing.**
+Run with `VK_TEGRA_DC_PRESENT_LOG=2` and look for `moved below the other
+layers`. If it's missing, check that `VK_TEGRA_DC_PRESENT_BOTTOM` isn't set to
+`0` and that the installed build is recent enough to have this feature.
 
 **A second fullscreen app won't start, or exits/crashes right away.**
 Expected, by design: this layer currently supports exactly one hardware
