@@ -5409,6 +5409,181 @@ layer_GetInstanceProcAddr(VkInstance inst, const char *name) {
 }
 
 /* ----------------------------------------------------------------------- */
+/* Moving to the bottom of the layer chain                                 */
+/* ----------------------------------------------------------------------- */
+
+/* This layer replaces vkQueuePresentKHR, so a layer below it (MangoHud, the
+   validation layer, ...) never sees a present. The loader orders the implicit
+   layers of one folder by readdir(), which differs between installs, so the
+   manifest can't put us last.
+
+   Instead the loader gets the top_* functions below. They pass everything on,
+   and while the instance and the device are created they append one link to the
+   loader's chain, so that the last layer calls layer_CreateInstance and
+   layer_CreateDevice where it would have called the driver. If we are last
+   already, top_* calls them directly. VK_TEGRA_DC_PRESENT_BOTTOM=0 keeps the
+   loader's order. */
+
+typedef struct TopNode {
+    struct TopNode *next;
+    void *key;
+    PFN_vkGetInstanceProcAddr gipa;   /* instances */
+    PFN_vkGetDeviceProcAddr   gdpa;   /* devices */
+} TopNode;
+
+static TopNode *g_top_nodes;
+static pthread_mutex_t g_top_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void top_insert(TopNode *n) {
+    pthread_mutex_lock(&g_top_lock);
+    n->next = g_top_nodes;
+    g_top_nodes = n;
+    pthread_mutex_unlock(&g_top_lock);
+}
+
+/* Copies the node with this key to *out; also unlinks and frees it if asked. */
+static bool top_find(void *key, TopNode *out, bool take) {
+    bool found = false;
+    pthread_mutex_lock(&g_top_lock);
+    for (TopNode **p = &g_top_nodes; *p; p = &(*p)->next) {
+        if ((*p)->key != key) continue;
+        TopNode *n = *p;
+        *out = *n;
+        found = true;
+        if (take) { *p = n->next; free(n); }
+        break;
+    }
+    pthread_mutex_unlock(&g_top_lock);
+    return found;
+}
+
+static bool move_to_bottom(void) {
+    const char *e = getenv("VK_TEGRA_DC_PRESENT_BOTTOM");
+    return !e || strcmp(e, "0");
+}
+
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+top_GetInstanceProcAddr(VkInstance inst, const char *name);
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+top_GetDeviceProcAddr(VkDevice dev, const char *name);
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+top_CreateInstance(const VkInstanceCreateInfo *ci,
+                   const VkAllocationCallbacks *pAlloc, VkInstance *pInst) {
+    VkLayerInstanceCreateInfo *lci = (VkLayerInstanceCreateInfo *)ci->pNext;
+    while (lci && !(lci->sType == VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO &&
+                    lci->function == VK_LAYER_LINK_INFO))
+        lci = (VkLayerInstanceCreateInfo *)lci->pNext;
+    if (!lci || !lci->u.pLayerInfo) return VK_ERROR_INITIALIZATION_FAILED;
+
+    TopNode *node = calloc(1, sizeof(*node));
+    if (!node) return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+    VkLayerInstanceLink *own = lci->u.pLayerInfo, *last = own;
+    while (last->pNext) last = last->pNext;
+
+    VkResult r;
+    if (last == own || !move_to_bottom()) {
+        node->gipa = layer_GetInstanceProcAddr;
+        r = layer_CreateInstance(ci, pAlloc, pInst);
+    } else {
+        VkLayerInstanceLink saved = *last, bottom = *last;
+        last->pfnNextGetInstanceProcAddr = layer_GetInstanceProcAddr;
+        last->pNext = &bottom;
+        node->gipa = own->pfnNextGetInstanceProcAddr;
+        lci->u.pLayerInfo = own->pNext;
+        PFN_vkCreateInstance next =
+            (PFN_vkCreateInstance)node->gipa(VK_NULL_HANDLE, "vkCreateInstance");
+        r = next ? next(ci, pAlloc, pInst) : VK_ERROR_INITIALIZATION_FAILED;
+        *last = saved;
+        LOG_INFO("CreateInstance: moved below the other layers");
+    }
+    if (r != VK_SUCCESS) { free(node); return r; }
+    node->key = dispatch_key(*pInst);
+    top_insert(node);
+    return r;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+top_DestroyInstance(VkInstance inst, const VkAllocationCallbacks *pAlloc) {
+    TopNode n;
+    if (!inst || !top_find(dispatch_key(inst), &n, true)) return;
+    PFN_vkDestroyInstance next = (PFN_vkDestroyInstance)n.gipa(inst, "vkDestroyInstance");
+    if (next) next(inst, pAlloc);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+top_CreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo *ci,
+                 const VkAllocationCallbacks *pAlloc, VkDevice *pDev) {
+    VkLayerDeviceCreateInfo *lci = (VkLayerDeviceCreateInfo *)ci->pNext;
+    while (lci && !(lci->sType == VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO &&
+                    lci->function == VK_LAYER_LINK_INFO))
+        lci = (VkLayerDeviceCreateInfo *)lci->pNext;
+    if (!lci || !lci->u.pLayerInfo) return VK_ERROR_INITIALIZATION_FAILED;
+
+    TopNode *node = calloc(1, sizeof(*node));
+    if (!node) return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+    VkLayerDeviceLink *own = lci->u.pLayerInfo, *last = own;
+    while (last->pNext) last = last->pNext;
+
+    VkResult r;
+    if (last == own || !move_to_bottom()) {
+        node->gdpa = layer_GetDeviceProcAddr;
+        r = layer_CreateDevice(phys, ci, pAlloc, pDev);
+    } else {
+        VkLayerDeviceLink saved = *last, bottom = *last;
+        last->pfnNextGetInstanceProcAddr = layer_GetInstanceProcAddr;
+        last->pfnNextGetDeviceProcAddr   = layer_GetDeviceProcAddr;
+        last->pNext = &bottom;
+        node->gdpa = own->pfnNextGetDeviceProcAddr;
+        PFN_vkGetInstanceProcAddr next_gipa = own->pfnNextGetInstanceProcAddr;
+        lci->u.pLayerInfo = own->pNext;
+        PFN_vkCreateDevice next =
+            (PFN_vkCreateDevice)next_gipa(VK_NULL_HANDLE, "vkCreateDevice");
+        r = next ? next(phys, ci, pAlloc, pDev) : VK_ERROR_INITIALIZATION_FAILED;
+        *last = saved;
+        LOG_INFO("CreateDevice: moved below the other layers");
+    }
+    if (r != VK_SUCCESS) { free(node); return r; }
+    node->key = dispatch_key(*pDev);
+    top_insert(node);
+    return r;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+top_DestroyDevice(VkDevice dev, const VkAllocationCallbacks *pAlloc) {
+    TopNode n;
+    if (!dev || !top_find(dispatch_key(dev), &n, true)) return;
+    PFN_vkDestroyDevice next = (PFN_vkDestroyDevice)n.gdpa(dev, "vkDestroyDevice");
+    if (next) next(dev, pAlloc);
+}
+
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+top_GetDeviceProcAddr(VkDevice dev, const char *name) {
+    TopNode n;
+    if (!strcmp(name, "vkGetDeviceProcAddr")) return (PFN_vkVoidFunction)top_GetDeviceProcAddr;
+    if (!strcmp(name, "vkDestroyDevice"))     return (PFN_vkVoidFunction)top_DestroyDevice;
+    if (!dev || !top_find(dispatch_key(dev), &n, false)) return NULL;
+    return n.gdpa(dev, name);
+}
+
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+top_GetInstanceProcAddr(VkInstance inst, const char *name) {
+    TopNode n;
+#define MATCH(f) if (!strcmp(name, "vk" #f)) return (PFN_vkVoidFunction)top_##f
+    MATCH(GetInstanceProcAddr);
+    MATCH(CreateInstance);
+    MATCH(DestroyInstance);
+    MATCH(CreateDevice);
+    MATCH(GetDeviceProcAddr);
+    MATCH(DestroyDevice);
+#undef MATCH
+    if (!inst || !top_find(dispatch_key(inst), &n, false)) return NULL;
+    return n.gipa(inst, name);
+}
+
+/* ----------------------------------------------------------------------- */
 /* Loader negotiation (Vulkan layer interface v2)                          */
 /* ----------------------------------------------------------------------- */
 
@@ -5422,8 +5597,8 @@ vkNegotiateLoaderLayerInterfaceVersion(VkNegotiateLayerInterface *pInterface) {
        symbol and re-entering us. The loader doesn't need the public symbol
        in interface v2 — it stores these function pointers and calls them
        directly. */
-    pInterface->pfnGetInstanceProcAddr      = layer_GetInstanceProcAddr;
-    pInterface->pfnGetDeviceProcAddr        = layer_GetDeviceProcAddr;
+    pInterface->pfnGetInstanceProcAddr      = top_GetInstanceProcAddr;
+    pInterface->pfnGetDeviceProcAddr        = top_GetDeviceProcAddr;
     pInterface->pfnGetPhysicalDeviceProcAddr = NULL;
     layer_log_init();
 
