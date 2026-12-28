@@ -576,6 +576,8 @@ typedef struct {
     PFN_vkDeviceWaitIdle         DeviceWaitIdle;
     PFN_vkGetDeviceQueue         GetDeviceQueue;
     PFN_vkQueueSubmit            QueueSubmit;
+    PFN_vkQueueSubmit2KHR        QueueSubmit2;     /* NULL before Vulkan 1.3 */
+    PFN_vkQueueSubmit2KHR        QueueSubmit2KHR;  /* NULL without VK_KHR_synchronization2 */
     PFN_vkQueueWaitIdle          QueueWaitIdle;
 
     PFN_vkCreateImage            CreateImage;
@@ -4791,6 +4793,35 @@ layer_QueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo *pSubm
     return r;
 }
 
+/* Same lock as layer_QueueSubmit. Without this, an app that submits with
+   vkQueueSubmit2 (libplacebo, so mpv) and our worker reach the queue at the
+   same time, and the app can wait forever for a submit that got lost. */
+static VkResult queue_submit2_locked(VkQueue queue, bool khr, uint32_t submitCount,
+                                     const VkSubmitInfo2KHR *pSubmits, VkFence fence) {
+    DevNode *dev = dev_lookup(dispatch_key(queue));
+    if (!dev) return VK_ERROR_INITIALIZATION_FAILED;
+    pthread_mutex_lock(&dev->submit_lock);
+    VkResult r = (khr ? dev->d.QueueSubmit2KHR : dev->d.QueueSubmit2)(queue, submitCount, pSubmits, fence);
+    pthread_mutex_unlock(&dev->submit_lock);
+    if (r != VK_SUCCESS)
+        LOG_ERR("vkQueueSubmit2 FAILED: ret=%d queue=%p submitCount=%u", r, (void*)queue, submitCount);
+    if (g_diag_wait_after_submit) {
+        VkResult wr = dev->d.DeviceWaitIdle(dev->device);
+        if (wr != VK_SUCCESS) LOG_ERR("DIAG DeviceWaitIdle after vkQueueSubmit2 returned %d", wr);
+    }
+    return r;
+}
+
+VK_LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL
+layer_QueueSubmit2(VkQueue queue, uint32_t submitCount, const VkSubmitInfo2KHR *pSubmits, VkFence fence) {
+    return queue_submit2_locked(queue, false, submitCount, pSubmits, fence);
+}
+
+VK_LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL
+layer_QueueSubmit2KHR(VkQueue queue, uint32_t submitCount, const VkSubmitInfo2KHR *pSubmits, VkFence fence) {
+    return queue_submit2_locked(queue, true, submitCount, pSubmits, fence);
+}
+
 VK_LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL
 layer_WaitForFences(VkDevice device, uint32_t fenceCount, const VkFence *pFences,
                      VkBool32 waitAll, uint64_t timeout) {
@@ -5218,6 +5249,8 @@ layer_CreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo *ci,
     D(DeviceWaitIdle);
     D(GetDeviceQueue);
     D(QueueSubmit);
+    D(QueueSubmit2);
+    D(QueueSubmit2KHR);
     D(QueueWaitIdle);
     D(CreateImage);
     D(DestroyImage);
@@ -5364,6 +5397,8 @@ static PFN_vkVoidFunction layer_intercept_device(const char *name) {
     MATCH(AcquireNextImageKHR);
     MATCH(QueuePresentKHR);
     MATCH(QueueSubmit);
+    MATCH(QueueSubmit2);
+    MATCH(QueueSubmit2KHR);
     MATCH(QueueWaitIdle);
     MATCH(DeviceWaitIdle);
     MATCH(WaitForFences);
@@ -5391,6 +5426,9 @@ layer_GetDeviceProcAddr(VkDevice dev, const char *name) {
         if (!strcmp(name, "vkCreateSwapchainKHR")) return (PFN_vkVoidFunction)layer_CreateSwapchainKHR;
         return node->d.GetDeviceProcAddr(dev, name);
     }
+    /* Apps take a non-NULL answer as "the driver has it" */
+    if ((!strcmp(name, "vkQueueSubmit2") && !node->d.QueueSubmit2) ||
+        (!strcmp(name, "vkQueueSubmit2KHR") && !node->d.QueueSubmit2KHR)) return NULL;
     PFN_vkVoidFunction fn = layer_intercept_device(name);
     if (fn) return fn;
     return node->d.GetDeviceProcAddr(dev, name);
@@ -5400,11 +5438,13 @@ VK_LAYER_EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
 layer_GetInstanceProcAddr(VkInstance inst, const char *name) {
     PFN_vkVoidFunction fn = layer_intercept_instance(name);
     if (fn) return fn;
+    bool submit2 = !strncmp(name, "vkQueueSubmit2", 14);
     fn = layer_intercept_device(name);
-    if (fn) return fn;
+    if (fn && !submit2) return fn;
     if (!inst) return NULL;
     InstNode *node = inst_lookup(dispatch_key(inst));
     if (!node) return NULL;
+    if (fn) return node->d.GetInstanceProcAddr(inst, name) ? fn : NULL;
     return node->d.GetInstanceProcAddr(inst, name);
 }
 
