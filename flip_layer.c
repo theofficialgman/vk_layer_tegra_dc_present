@@ -3605,6 +3605,44 @@ layer_GetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice physicalDevice,
     return VK_SUCCESS;
 }
 
+/* The formats to offer for a surface that gets the FLIP4 treatment: the BGRA8
+ * and RGBA8 ones that this layer can show, but only those that the driver
+ * offers for the surface as well.
+ *
+ * The app can replace its FLIP4 swapchain with one that goes to native WSI
+ * (vsync turned off, window no longer fullscreen), and it chooses the format
+ * for it while the FLIP4 one still answers the queries. NVIDIA's X11 WSI only
+ * offers BGRA8, but takes an RGBA8 swapchain without an error and shows it with
+ * red and blue swapped. Found 2026-12-29 with Bread & Fred (DXVK), after
+ * turning vsync off in fullscreen. */
+#define MAX_FLIP4_FORMATS 4
+static uint32_t flip4_formats(VkPhysicalDevice physicalDevice, Surface *s,
+                              VkSurfaceFormatKHR *out) {
+    static const VkFormat ours[MAX_FLIP4_FORMATS] = {
+        VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM,
+        VK_FORMAT_B8G8R8A8_SRGB,  VK_FORMAT_R8G8B8A8_SRGB,
+    };
+    VkSurfaceFormatKHR native[64];
+    uint32_t nn = sizeof(native) / sizeof(native[0]), n = 0;
+    InstNode *in = inst_lookup(dispatch_key(physicalDevice));
+    VkResult r = VK_ERROR_INITIALIZATION_FAILED;
+    if (in && s->icd_surface && in->d.GetPhysicalDeviceSurfaceFormatsKHR)
+        r = in->d.GetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, s->icd_surface, &nn, native);
+    if (r == VK_SUCCESS || r == VK_INCOMPLETE)
+        for (uint32_t i = 0; i < MAX_FLIP4_FORMATS; i++)
+            for (uint32_t j = 0; j < nn; j++)
+                if (native[j].format == ours[i] &&
+                    native[j].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+                    out[n++] = native[j];
+                    break;
+                }
+    if (!n) { /* no answer from the driver: what it is known to offer */
+        out[n++] = (VkSurfaceFormatKHR){ VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };
+        out[n++] = (VkSurfaceFormatKHR){ VK_FORMAT_B8G8R8A8_SRGB,  VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };
+    }
+    return n;
+}
+
 VK_LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL
 layer_GetPhysicalDeviceSurfaceFormatsKHR(VkPhysicalDevice physicalDevice,
                                           VkSurfaceKHR surface,
@@ -3616,15 +3654,8 @@ layer_GetPhysicalDeviceSurfaceFormatsKHR(VkPhysicalDevice physicalDevice,
         VkSurfaceKHR real = (s && s->icd_surface) ? s->icd_surface : surface;
         return in->d.GetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, real, pCount, pFormats);
     }
-    /* We support BGRA8 and RGBA8 UNORM and SRGB variants in OPTIMAL tiling
-       with OPAQUE_FD export. These are the four formats we expose. */
-    static const VkSurfaceFormatKHR formats[] = {
-        { VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
-        { VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
-        { VK_FORMAT_B8G8R8A8_SRGB,  VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
-        { VK_FORMAT_R8G8B8A8_SRGB,  VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
-    };
-    uint32_t avail = sizeof(formats) / sizeof(formats[0]);
+    VkSurfaceFormatKHR formats[MAX_FLIP4_FORMATS];
+    uint32_t avail = flip4_formats(physicalDevice, s, formats);
     if (!pFormats) { *pCount = avail; return VK_SUCCESS; }
     uint32_t n = *pCount < avail ? *pCount : avail;
     memcpy(pFormats, formats, n * sizeof(VkSurfaceFormatKHR));
@@ -3696,13 +3727,8 @@ layer_GetPhysicalDeviceSurfaceFormats2KHR(VkPhysicalDevice physicalDevice,
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     /* Get the v1 formats, then wrap each into a VkSurfaceFormat2KHR. */
-    static const VkSurfaceFormatKHR formats[] = {
-        { VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
-        { VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
-        { VK_FORMAT_B8G8R8A8_SRGB,  VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
-        { VK_FORMAT_R8G8B8A8_SRGB,  VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
-    };
-    uint32_t avail = sizeof(formats) / sizeof(formats[0]);
+    VkSurfaceFormatKHR formats[MAX_FLIP4_FORMATS];
+    uint32_t avail = flip4_formats(physicalDevice, s, formats);
     if (!pFormats) { *pCount = avail; return VK_SUCCESS; }
     uint32_t n = *pCount < avail ? *pCount : avail;
     for (uint32_t i = 0; i < n; i++) {
