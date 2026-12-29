@@ -3848,6 +3848,7 @@ layer_CreateSwapchainKHR(VkDevice device,
                           VkSwapchainKHR *pOut) {
     DevNode *dev = dev_lookup(dispatch_key(device));
     if (!dev) return VK_ERROR_INITIALIZATION_FAILED;
+    VkSwapchainCreateInfoKHR no_old_ci = *ci;
 
     /* FLIP_TEST: recreation (e.g. windowed -> fullscreen, a common trigger)
      * was never handled -- ci->oldSwapchain was silently ignored, leaving
@@ -3887,6 +3888,10 @@ layer_CreateSwapchainKHR(VkDevice device,
     if (ci->oldSwapchain != VK_NULL_HANDLE && as_swapchain(ci->oldSwapchain)) {
         LOG_INFO("CreateSwapchainKHR: oldSwapchain=%p present, cleaning it up first", (void *)ci->oldSwapchain);
         layer_DestroySwapchainKHR(device, ci->oldSwapchain, pAlloc);
+        /* The driver never knew this handle: it must not get it if the new
+           swapchain goes to native WSI, it would crash. */
+        no_old_ci.oldSwapchain = VK_NULL_HANDLE;
+        ci = &no_old_ci;
     }
 
     Surface *surf = as_surface(ci->surface);
