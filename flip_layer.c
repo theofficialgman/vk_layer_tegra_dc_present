@@ -568,6 +568,11 @@ typedef struct {
        framebuffer/image-view chain that depends on the mismatched format. */
     PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR  GetPhysicalDeviceSurfaceCapabilities2KHR;
     PFN_vkGetPhysicalDeviceSurfaceFormats2KHR       GetPhysicalDeviceSurfaceFormats2KHR;
+
+    /* Only intercepted to translate our surface handle; NULL if the driver
+       lacks them */
+    PFN_vkGetPhysicalDeviceSurfaceCapabilities2EXT  GetPhysicalDeviceSurfaceCapabilities2EXT;
+    PFN_vkGetPhysicalDevicePresentRectanglesKHR     GetPhysicalDevicePresentRectanglesKHR;
 } InstanceDispatch;
 
 typedef struct {
@@ -682,6 +687,9 @@ typedef struct DevNode {
        handle cleanup of state created by layer_CreateXlibSurfaceKHR /
        layer_CreateXcbSurfaceKHR (the icd_surface in our Surface*). */
     bool passthrough;
+    /* Created without VK_KHR_swapchain or without memory export: its
+       swapchains, if any, are native ones. Other devices are not affected. */
+    bool no_flip;
     DeviceDispatch d;
     /* Loader callback that marks a queue or command buffer this layer got
        from the next layer itself as belonging to this device -- see
@@ -3706,6 +3714,67 @@ layer_GetPhysicalDeviceSurfaceFormats2KHR(VkPhysicalDevice physicalDevice,
     return n == avail ? VK_SUCCESS : VK_INCOMPLETE;
 }
 
+/* The remaining functions that take a surface. The driver treats any handle as
+   a pointer to its own object, so ours must never reach it: vulkaninfo 1.4
+   crashed that way. */
+static VkSurfaceKHR driver_surface(VkSurfaceKHR surface) {
+    Surface *s = as_surface(surface);
+    return s ? s->icd_surface : surface;   /* VK_NULL_HANDLE if it has none */
+}
+
+VK_LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL
+layer_GetPhysicalDeviceSurfaceCapabilities2EXT(VkPhysicalDevice physicalDevice,
+                                                VkSurfaceKHR surface,
+                                                VkSurfaceCapabilities2EXT *pCaps) {
+    Surface *s = as_surface(surface);
+    if (s && surface_wants_flip4(s)) {
+        /* Same answer as the other variants, and no vblank counter. */
+        VkSurfaceCapabilitiesKHR c;
+        VkResult r = layer_GetPhysicalDeviceSurfaceCapabilitiesKHR(physicalDevice, surface, &c);
+        if (r != VK_SUCCESS) return r;
+        pCaps->minImageCount           = c.minImageCount;
+        pCaps->maxImageCount           = c.maxImageCount;
+        pCaps->currentExtent           = c.currentExtent;
+        pCaps->minImageExtent          = c.minImageExtent;
+        pCaps->maxImageExtent          = c.maxImageExtent;
+        pCaps->maxImageArrayLayers     = c.maxImageArrayLayers;
+        pCaps->supportedTransforms     = c.supportedTransforms;
+        pCaps->currentTransform        = c.currentTransform;
+        pCaps->supportedCompositeAlpha = c.supportedCompositeAlpha;
+        pCaps->supportedUsageFlags     = c.supportedUsageFlags;
+        pCaps->supportedSurfaceCounters = 0;
+        return VK_SUCCESS;
+    }
+    InstNode *in = inst_lookup(dispatch_key(physicalDevice));
+    VkSurfaceKHR real = driver_surface(surface);
+    if (!in || !in->d.GetPhysicalDeviceSurfaceCapabilities2EXT || !real)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    return in->d.GetPhysicalDeviceSurfaceCapabilities2EXT(physicalDevice, real, pCaps);
+}
+
+VK_LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL
+layer_GetPhysicalDevicePresentRectanglesKHR(VkPhysicalDevice physicalDevice,
+                                             VkSurfaceKHR surface,
+                                             uint32_t *pCount, VkRect2D *pRects) {
+    InstNode *in = inst_lookup(dispatch_key(physicalDevice));
+    VkSurfaceKHR real = driver_surface(surface);
+    if (!in || !in->d.GetPhysicalDevicePresentRectanglesKHR || !real)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    return in->d.GetPhysicalDevicePresentRectanglesKHR(physicalDevice, real, pCount, pRects);
+}
+
+VK_LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL
+layer_GetDeviceGroupSurfacePresentModesKHR(VkDevice device, VkSurfaceKHR surface,
+                                            VkDeviceGroupPresentModeFlagsKHR *pModes) {
+    DevNode *dev = dev_lookup(dispatch_key(device));
+    VkSurfaceKHR real = driver_surface(surface);
+    PFN_vkGetDeviceGroupSurfacePresentModesKHR next = dev ?
+        (PFN_vkGetDeviceGroupSurfacePresentModesKHR)
+        dev->d.GetDeviceProcAddr(device, "vkGetDeviceGroupSurfacePresentModesKHR") : NULL;
+    if (!next || !real) return VK_ERROR_INITIALIZATION_FAILED;
+    return next(device, real, pModes);
+}
+
 /* ----------------------------------------------------------------------- */
 /* Swapchain creation                                                      */
 /* ----------------------------------------------------------------------- */
@@ -3831,7 +3900,7 @@ layer_CreateSwapchainKHR(VkDevice device,
         return r;
     }
 
-    if (g_layer_disabled || !surf)
+    if (g_layer_disabled || dev->no_flip || !surf)
         return fallback_to_native_swapchain(dev, device, ci, surf, pAlloc, pOut);
 
     /* Lazy-load libX11, libGL, libGLX. We can't link these in at build time
@@ -5085,6 +5154,8 @@ layer_CreateInstance(const VkInstanceCreateInfo *ci,
     I(GetPhysicalDeviceSurfacePresentModesKHR);
     I(GetPhysicalDeviceSurfaceCapabilities2KHR);
     I(GetPhysicalDeviceSurfaceFormats2KHR);
+    I(GetPhysicalDeviceSurfaceCapabilities2EXT);
+    I(GetPhysicalDevicePresentRectanglesKHR);
 #undef I
     /* Determine whether this instance has any NVIDIA physical device.
        We check now — before any surfaces are created — so that surface
@@ -5317,13 +5388,14 @@ layer_CreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo *ci,
 
     /* Sanity check: any of these being NULL means the next layer / ICD
        didn't expose them, which means our present path can't function.
-       Don't crash — set the disabled flag so subsequent swapchain hooks
-       fall through to passthrough. */
+       Don't crash — set this device's flag so its swapchain hooks fall
+       through to native WSI. Usual for devices that never present, so this
+       must not turn the layer off for the program's other devices. */
     if (!node->d.GetMemoryFdKHR || !node->d.CreateSwapchainKHR) {
-        LOG_WARN("CreateDevice: required entrypoints missing (GetMemoryFdKHR=%p CreateSwapchainKHR=%p); disabling layer for this device",
+        LOG_INFO("CreateDevice: no GetMemoryFdKHR (%p) or CreateSwapchainKHR (%p); layer not used for this device",
                  (void*)node->d.GetMemoryFdKHR,
                  (void*)node->d.CreateSwapchainKHR);
-        g_layer_disabled = true;
+        node->no_flip = true;
     }
 
     if (in) in->d.GetPhysicalDeviceMemoryProperties(phys, &node->memp);
@@ -5383,6 +5455,8 @@ static PFN_vkVoidFunction layer_intercept_instance(const char *name) {
     MATCH(GetPhysicalDeviceSurfacePresentModesKHR);
     MATCH(GetPhysicalDeviceSurfaceCapabilities2KHR);
     MATCH(GetPhysicalDeviceSurfaceFormats2KHR);
+    MATCH(GetPhysicalDeviceSurfaceCapabilities2EXT);
+    MATCH(GetPhysicalDevicePresentRectanglesKHR);
 #undef MATCH
     return NULL;
 }
@@ -5408,8 +5482,18 @@ static PFN_vkVoidFunction layer_intercept_device(const char *name) {
     MATCH(CreateRenderPass);
     MATCH(CreateRenderPass2);
     MATCH(CreateRenderPass2KHR);
+    MATCH(GetDeviceGroupSurfacePresentModesKHR);
 #undef MATCH
     return NULL;
+}
+
+/* Functions that not every driver has. Apps take a non-NULL answer as "the
+   driver has it", so ours is only returned if the next layer has one too. */
+static bool optional_function(const char *name) {
+    return !strcmp(name, "vkQueueSubmit2") || !strcmp(name, "vkQueueSubmit2KHR") ||
+           !strcmp(name, "vkGetPhysicalDeviceSurfaceCapabilities2EXT") ||
+           !strcmp(name, "vkGetPhysicalDevicePresentRectanglesKHR") ||
+           !strcmp(name, "vkGetDeviceGroupSurfacePresentModesKHR");
 }
 
 VK_LAYER_EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
@@ -5418,17 +5502,17 @@ layer_GetDeviceProcAddr(VkDevice dev, const char *name) {
     if (!node) return NULL;
     if (node->passthrough) {
         /* Non-NVIDIA passthrough device.  Return the next layer's function
-           for everything except the two functions we must still intercept:
-           DestroyDevice (to clean up our DevNode) and CreateSwapchainKHR
+           for everything except what we must still intercept: DestroyDevice
+           (to clean up our DevNode) and the functions that take a surface
            (to substitute the real ICD surface handle for our Surface*
            wrapper before forwarding to the ICD). */
         if (!strcmp(name, "vkDestroyDevice"))     return (PFN_vkVoidFunction)layer_DestroyDevice;
         if (!strcmp(name, "vkCreateSwapchainKHR")) return (PFN_vkVoidFunction)layer_CreateSwapchainKHR;
+        if (!strcmp(name, "vkGetDeviceGroupSurfacePresentModesKHR") && node->d.GetDeviceProcAddr(dev, name))
+            return (PFN_vkVoidFunction)layer_GetDeviceGroupSurfacePresentModesKHR;
         return node->d.GetDeviceProcAddr(dev, name);
     }
-    /* Apps take a non-NULL answer as "the driver has it" */
-    if ((!strcmp(name, "vkQueueSubmit2") && !node->d.QueueSubmit2) ||
-        (!strcmp(name, "vkQueueSubmit2KHR") && !node->d.QueueSubmit2KHR)) return NULL;
+    if (optional_function(name) && !node->d.GetDeviceProcAddr(dev, name)) return NULL;
     PFN_vkVoidFunction fn = layer_intercept_device(name);
     if (fn) return fn;
     return node->d.GetDeviceProcAddr(dev, name);
@@ -5437,10 +5521,8 @@ layer_GetDeviceProcAddr(VkDevice dev, const char *name) {
 VK_LAYER_EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
 layer_GetInstanceProcAddr(VkInstance inst, const char *name) {
     PFN_vkVoidFunction fn = layer_intercept_instance(name);
-    if (fn) return fn;
-    bool submit2 = !strncmp(name, "vkQueueSubmit2", 14);
-    fn = layer_intercept_device(name);
-    if (fn && !submit2) return fn;
+    if (!fn) fn = layer_intercept_device(name);
+    if (fn && !optional_function(name)) return fn;
     if (!inst) return NULL;
     InstNode *node = inst_lookup(dispatch_key(inst));
     if (!node) return NULL;
